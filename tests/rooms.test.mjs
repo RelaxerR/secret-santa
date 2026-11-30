@@ -148,3 +148,36 @@ test('max membership, service switch, busy lock and shared daily budget are enfo
   f.busy(); assert.equal(f.api('state').error.code,'BUSY');
   f.props.SERVICE_ENABLED = 'false'; assert.equal(f.api('state').error.code,'MAINTENANCE');
 });
+
+test('members update only their own profile before the draw', () => {
+  const f = fixture();
+  const organizer = f.create().data.me;
+  const guest = f.join(4).data.me;
+  const updated = { ...profile(4), name: 'Updated guest', wishes: [{ text: 'Tea', url: '' }] };
+  const result = f.api('profile', 4, { memberId: organizer.id, profile: updated }).data;
+  assert.equal(result.me.id, guest.id);
+  assert.equal(result.me.name, updated.name);
+  assert.deepEqual(result.me.wishes, updated.wishes);
+  assert.deepEqual(f.api('state').data.me, organizer);
+  f.join(5);
+  f.api('draw');
+  assert.equal(f.api('profile', 4, { profile: updated }).error.code, 'ROOM_CLOSED');
+});
+
+test('only the organizer can remove a guest before the draw and old credentials stay revoked', () => {
+  const f = fixture();
+  const organizer = f.create().data.me;
+  const first = f.join(4).data.me;
+  const last = f.join(5).data.me;
+  assert.equal(f.api('remove', 5, { memberId: first.id }).error.code, 'ACCESS_DENIED');
+  assert.equal(f.api('remove', 3, { memberId: organizer.id }).error.code, 'INVALID_INPUT');
+  const remove = () => f.api('remove', 3, { memberId: first.id });
+  assert.deepEqual(remove().data.members.map(p => p.id), [organizer.id, last.id]);
+  assert.equal(remove().data.members.length, 2);
+  assert.equal(f.api('state', 4).error.code, 'ACCESS_DENIED');
+  assert.equal(f.join(4).error.code, 'ACCESS_DENIED');
+  assert.equal(JSON.stringify(f.table).includes(first.name), false);
+  f.join(6);
+  f.api('draw');
+  assert.equal(f.api('remove', 3, { memberId: last.id }).error.code, 'ROOM_CLOSED');
+});

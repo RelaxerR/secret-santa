@@ -9,6 +9,8 @@ GET /exec открывает страницу диагностики. Для и�
 | join | roomId, invite, новый token и профиль |
 | state | roomId и личный token |
 | edit | roomId, token и новый список wishes до жеребьёвки |
+| profile | roomId, token и полный профиль текущего участника до жеребьёвки |
+| remove | roomId, token организатора и memberId гостя до жеребьёвки |
 | draw | roomId и token организатора. Повтор возвращает прежний результат |
 | delete | roomId и token организатора. Удаляет данные комнаты |
 

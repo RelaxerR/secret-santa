@@ -6,7 +6,7 @@ function doPost(e) {
     let request;
     try { request = JSON.parse(raw); } catch (_) { requireInput_(false); }
     requireInput_(request && typeof request === 'object');
-    requireInput_(['create','join','peek','state','edit','draw','delete'].includes(request.action));
+    requireInput_(['create','join','peek','state','edit','profile','remove','draw','delete'].includes(request.action));
     const key = roomKey_(request.roomId);
     if (['create','join','peek'].includes(request.action)) secret_(request.invite);
     if (request.action !== 'peek') secret_(request.token);
@@ -137,7 +137,9 @@ function roomStore_(settings) {
       // Each profile is bounded below the Sheets 50,000-character cell limit.
       // One contiguous range is the commit, including draw assignments. JSON cells always start with "{".
       const cells = [key, expires, JSON.stringify(state.metadata)].concat(state.people.map(function (p) { return JSON.stringify(p); }));
-      sheet.getRange(row, 1, 1, cells.length).setValues([cells]);
+      // Empty trailing cells are part of the same write, including after a removal.
+      while (cells.length < columns) cells.push('');
+      sheet.getRange(row, 1, 1, columns).setValues([cells]);
       SpreadsheetApp.flush();
     },
     clear: function (row) {
@@ -204,6 +206,7 @@ function routeRoom_(q, store, key, now) {
   let person = state.people.find(function (p) { return equalHash_(p.auth, auth); });
   let changed = false;
   if (q.action === 'join' && !person) {
+    if ((state.metadata.removed || []).includes(auth)) noAccess_();
     if (state.metadata.drawn) rejectRoom_('ROOM_CLOSED', 'Жеребьёвка уже прошла.');
     if (state.people.length >= 50) rejectRoom_('ROOM_FULL', 'В комнате уже 50 участников.');
     person = member_(q.profile, auth);
@@ -211,10 +214,30 @@ function routeRoom_(q, store, key, now) {
     changed = true;
   }
   if (!person) noAccess_();
-  if (['create','draw','delete'].includes(q.action) && person.id !== state.people[0].id) noAccess_();
+  if (['create','remove','draw','delete'].includes(q.action) && person.id !== state.people[0].id) noAccess_();
   if (q.action === 'delete') {
     store.clear(row);
     return { deleted: true };
+  }
+  if (q.action === 'remove') {
+    if (state.metadata.drawn) rejectRoom_('ROOM_CLOSED', 'После жеребьёвки состав комнаты зафиксирован.');
+    requireInput_(typeof q.memberId === 'string' && /^[a-f0-9-]{36}$/i.test(q.memberId) && q.memberId !== person.id);
+    const target = state.people.findIndex(function (p) { return p.id === q.memberId; });
+    if (target > 0) {
+      const removed = state.metadata.removed || (state.metadata.removed = []);
+      if (removed.length >= 500) rejectRoom_('ROOM_LIMIT', 'Достигнут лимит удалений в комнате.');
+      removed.push(state.people[target].auth);
+      state.people.splice(target, 1);
+      changed = true;
+    }
+  }
+  if (q.action === 'profile') {
+    if (state.metadata.drawn) rejectRoom_('ROOM_CLOSED', 'После жеребьёвки профиль зафиксирован.');
+    requireInput_(q.profile && typeof q.profile === 'object');
+    person.name = plainText_(q.profile.name, 80);
+    person.photo = avatar_(q.profile.photo);
+    person.wishes = wishes_(q.profile.wishes);
+    changed = true;
   }
   if (q.action === 'edit') {
     if (state.metadata.drawn) rejectRoom_('ROOM_CLOSED', 'После жеребьёвки пожелания зафиксированы.');
