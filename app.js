@@ -8,6 +8,10 @@ const participants = [];
 let room;
 let user;
 let draft;
+let editingProfile = false;
+let photoLoading = false;
+let removalTarget;
+const personalLinkKey = "santa:last-room";
 let pairs;
 let pendingPhoto;
 let photoVersion = 0;
@@ -23,16 +27,19 @@ function show(next) {
   notice('');
   for (const id of screens) $(id).hidden = id !== next;
   const home = next === 'home';
+  if ($('resume-room') && !home) $('resume-room').hidden = true;
   document.querySelector('.top').hidden = !home;
   $('phone').hidden = $('controls').hidden = home;
   $('return').hidden = next === 'room';
   $('edit-wishes').hidden = next !== 'room' || Boolean(pairs);
+  $('edit-profile').hidden = next !== 'room' || Boolean(pairs);
   $('switch-wrap').hidden = online || next !== 'room';
   if (online) {
     $('refresh').hidden = next !== 'room';
     $('delete-room').hidden = next !== 'room' || !isHost();
     $('personal').hidden = !['room','result'].includes(next);
   }
+  if (home && online) restoreRoomLink();
   if (next === 'room') renderRoom();
   if (next === 'confirm') {
     $('confirm-text').textContent = 'Каждый из ' + participants.length + ' участников узнает имя своего получателя. После этого состав комнаты закроется.';
@@ -77,15 +84,29 @@ $('create').onsubmit = e => {
 };
 function clearPhoto() {
   photoVersion++;
-  if (pendingPhoto) URL.revokeObjectURL(pendingPhoto);
+  if (pendingPhoto?.startsWith('blob:') && pendingPhoto !== user?.photo) URL.revokeObjectURL(pendingPhoto);
+  photoLoading = false;
   pendingPhoto = undefined;
   $('preview').textContent = '+';
 }
-function startProfile() {
-  draft = null;
+function startProfile(editing = false) {
+  editingProfile = editing;
+  draft = editing ? { ...user } : null;
   clearPhoto();
-  $('profile').reset();
+  const form = $('profile');
+  form.reset();
+  form.elements.avatar.required = !editing;
+  if (editing) {
+    form.elements.name.value = user.name;
+    showProfilePhoto(user.photo);
+  }
   show('profile');
+}
+function showProfilePhoto(source) {
+  const image = new Image();
+  image.alt = '';
+  image.src = source;
+  $('preview').replaceChildren(image);
 }
 const photo = $('profile').elements.avatar;
 photo.onchange = async () => {
@@ -93,10 +114,11 @@ photo.onchange = async () => {
   notice('');
   const version = photoVersion;
   const file = photo.files[0];
-  if (!file) return;
-  if (!['image/jpeg','image/png','image/webp'].includes(file.type) || file.size > 2 * 1024 * 1024) {
-    photo.value = ''; notice('Выберите JPEG, PNG или WebP до 2 МБ.'); return;
+  if (!file) { if (editingProfile) showProfilePhoto(user.photo); return; }
+  if (!['image/jpeg','image/png','image/webp'].includes(file.type) || file.size > 10 * 1024 * 1024) {
+    photo.value = ''; notice('Выберите JPEG, PNG или WebP до 10 МБ.'); return;
   }
+  photoLoading = true;
   const url = URL.createObjectURL(file);
   const img = new Image();
   img.src = url;
@@ -109,13 +131,19 @@ photo.onchange = async () => {
   } catch {
     URL.revokeObjectURL(url);
     if (version === photoVersion) { photo.value = ''; notice('Не удалось прочитать фото.'); }
+  } finally {
+    if (version === photoVersion) {
+      photoLoading = false;
+      if (editingProfile && !pendingPhoto) showProfilePhoto(user.photo);
+    }
   }
 };
 $('profile').onsubmit = e => {
   e.preventDefault();
   const name = e.currentTarget.elements.name.value.trim();
-  if (!name || !pendingPhoto) { notice('Укажите имя и дождитесь загрузки фото.'); return; }
-  draft = { name, photo: pendingPhoto, wishes: draft?.wishes || [] };
+  const selectedPhoto = pendingPhoto || (editingProfile && user.photo);
+  if (!name || !selectedPhoto || photoLoading) { notice('Укажите имя и дождитесь загрузки фото.'); return; }
+  draft = { name, photo: selectedPhoto, wishes: draft?.wishes || [] };
   openWishes(draft.wishes);
 };
 function addWish(value = {}) {
@@ -144,6 +172,9 @@ function readWishes() {
   }));
 }
 button('add', () => addWish().querySelector('input').focus());
+$('wishlist').addEventListener('keydown', event => {
+  if (event.key === 'Enter' && event.target.matches('input') && !event.isComposing) event.preventDefault();
+});
 $('wishlist').onsubmit = e => {
   e.preventDefault();
   const wishes = readWishes();
@@ -157,7 +188,15 @@ $('wishlist').onsubmit = e => {
   }
   if (online) {
     const { roomId, token, invite } = access;
-    if (draft) {
+    if (editingProfile) {
+      run(async () => {
+        const state = await api('profile', { roomId, token, profile: { ...draft, wishes } });
+        editingProfile = false;
+        draft = null;
+        pendingPhoto = undefined;
+        applyState(state);
+      });
+    } else if (draft) {
       const action = joiningRoom ? 'join' : 'create';
       const fields = { roomId, token, invite, profile: {...draft, wishes} };
       if (!joiningRoom) fields.room = room;
@@ -168,12 +207,19 @@ $('wishlist').onsubmit = e => {
         draft = null;
         pendingPhoto = undefined;
         history.replaceState(null, '', shareURL(access, true));
+        rememberRoom();
         applyState(state);
       });
     } else run(async () => applyState(await api('edit', { roomId, token, wishes })));
     return;
   }
-  if (draft) {
+  if (editingProfile) {
+    if (user.photo !== draft.photo) URL.revokeObjectURL(user.photo);
+    Object.assign(user, draft);
+    editingProfile = false;
+    draft = null;
+    pendingPhoto = undefined;
+  } else if (draft) {
     user = draft;
     participants.push(user);
     draft = null;
@@ -194,6 +240,19 @@ function renderRoom() {
     const img = new Image(); img.src = person.photo; img.className = 'avatar'; img.alt = '';
     const roles = [(online ? person.id === user.id : person === user) && 'вы', index === 0 && 'организатор'].filter(Boolean);
     li.append(img, person.name + (roles.length ? ' · ' + roles.join(', ') : ''));
+    if (index > 0 && isHost() && !pairs) {
+      const remove = document.createElement('button');
+      remove.type = 'button';
+      remove.className = 'plain danger remove-member';
+      remove.textContent = 'Удалить';
+      remove.setAttribute('aria-label', 'Удалить участника: ' + person.name);
+      remove.onclick = () => {
+        removalTarget = person;
+        $('remove-description').textContent = person.name + ' больше не будет участвовать в жеребьёвке. Профиль и пожелания будут удалены.';
+        $('remove-member').showModal();
+      };
+      li.append(remove);
+    }
     $('roster').append(li);
     $('switch').add(new Option(person.name, String(index), false, person === user));
   }
@@ -203,6 +262,22 @@ function renderRoom() {
   $('show-result').hidden = !pairs;
   $('invite').hidden = Boolean(pairs) || (online && !isHost());
 }
+button('edit-profile', () => { if (user && !pairs) startProfile(true); });
+button('cancel-remove', () => $('remove-member').close());
+button('confirm-remove', () => {
+  const target = removalTarget;
+  $('remove-member').close();
+  if (!target || !isHost() || pairs) return;
+  if (online) {
+    run(async () => applyState(await api('remove', { ...credentials(), memberId: target.id })));
+  } else {
+    const index = participants.indexOf(target);
+    if (index <= 0) return;
+    participants.splice(index, 1);
+    URL.revokeObjectURL(target.photo);
+    show('room');
+  }
+});
 button('edit-wishes', () => openWishes(user.wishes));
 $('switch').onchange = () => { user = participants[Number($('switch').value)]; show('room'); };
 button('invite', () => online ? openLink(false) : $('invitation').showModal());
@@ -243,7 +318,7 @@ function renderResult() {
 button('show-result', () => show('result'));
 button('return', () => {
   if (page === 'wishlist' && draft) { draft.wishes = readWishes(); show('profile'); return; }
-  if (page === 'profile') { clearPhoto(); draft = null; show(user ? 'room' : joiningRoom ? 'home' : 'create'); if (joiningRoom && !user) $('retry-entry').hidden = false; return; }
+  if (page === 'profile') { clearPhoto(); draft = null; editingProfile = false; show(user ? 'room' : joiningRoom ? 'home' : 'create'); if (joiningRoom && !user) $('retry-entry').hidden = false; return; }
   show(page === 'create' ? 'home' : 'room');
 });
 
@@ -289,11 +364,22 @@ button('copy', async () => {
 });
 button('personal', () => openLink(true));
 button('refresh', () => run(async () => applyState(await api('state', credentials()))));
+function rememberRoom() {
+  try { sessionStorage.setItem(personalLinkKey, shareURL(access, true)); } catch { /* private storage unavailable */ }
+}
+function restoreRoomLink() {
+  try {
+    const saved = new URL(sessionStorage.getItem(personalLinkKey));
+    if (saved.origin !== location.origin || saved.pathname !== location.pathname || !saved.hash) return;
+    $('resume-link').href = saved.href;
+    $('resume-room').hidden = false;
+  } catch { /* no saved room */ }
+}
 async function enter() {
   $('home-error').hidden = $('retry-entry').hidden = true;
   access = readAccess();
   if (!access) return;
-  if (access.token) { applyState(await api('state', credentials())); return; }
+  if (access.token) { applyState(await api('state', credentials())); rememberRoom(); return; }
   joiningRoom = true;
   const info = await api('peek', {roomId:access.roomId, invite:access.invite});
   if (info.drawn) throw new Error('Жеребьёвка уже прошла. Регистрация закрыта.');
@@ -305,6 +391,7 @@ async function enter() {
 if (online) {
   button('retry-entry', () => run(enter));
   if (location.hash) run(enter);
+  else restoreRoomLink();
   window.addEventListener('hashchange', () => location.reload());
 }
 
@@ -318,6 +405,7 @@ button('confirm-delete', () => {
   run(async () => {
     const result = await api('delete', credentials());
     if (!result?.deleted) throw new Error('Сервис не подтвердил удаление комнаты.');
+    try { sessionStorage.removeItem(personalLinkKey); } catch { /* private storage unavailable */ }
     history.replaceState(null, '', location.pathname + location.search);
     location.reload();
   });
