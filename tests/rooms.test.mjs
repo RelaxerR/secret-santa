@@ -181,3 +181,34 @@ test('only the organizer can remove a guest before the draw and old credentials 
   f.api('draw');
   assert.equal(f.api('remove', 3, { memberId: last.id }).error.code, 'ROOM_CLOSED');
 });
+
+test('organizer can set two mutual exclusions and draw across both pairs', () => {
+  const f = fixture();
+  const ids = [f.create(), f.join(4), f.join(5), f.join(6)].map(r => r.data.me.id);
+  const blocked = [ids.slice(0, 2), ids.slice(2)];
+  assert.equal(f.api('settings', 4, { exclusions: blocked }).error.code, 'ACCESS_DENIED');
+  assert.equal(f.api('settings', 3, { exclusions: [[ids[0], ids[0]]] }).error.code, 'INVALID_INPUT');
+  assert.equal(f.api('settings', 3, { exclusions: [[ids[0], 'other-room']] }).error.code, 'INVALID_INPUT');
+  assert.equal(f.api('settings', 3, { exclusions: [...blocked, [...blocked[0]].reverse()] }).data.exclusions.length, 2);
+  assert.equal(f.api('state', 4).data.exclusions, undefined);
+  assert.equal(f.api('draw').ok, true);
+  const snapshots = [3,4,5,6].map(n => f.api('state', n).data);
+  const results = snapshots.map(s => s.recipient.name);
+  assert.equal(new Set(results).size, 4);
+  results.forEach((name, i) => assert.equal(snapshots.slice(i < 2 ? 2 : 0, i < 2 ? 4 : 2).some(s => s.me.name === name), true));
+  assert.equal(f.api('settings', 3, { exclusions: [] }).error.code, 'ROOM_CLOSED');
+});
+
+test('impossible exclusions leave the room open and removal clears obsolete pairs', () => {
+  const f = fixture();
+  const ids = [f.create(), f.join(4), f.join(5)].map(r => r.data.me.id);
+  assert.equal(f.api('settings', 3, { exclusions: [ids.slice(0, 2)] }).ok, true);
+  const writes = f.writes();
+  assert.equal(f.api('draw').error.code, 'NO_ASSIGNMENT');
+  assert.equal(f.writes(), writes);
+  assert.equal(f.api('state').data.drawn, false);
+  assert.equal(f.api('state', 4).data.recipient, null);
+  assert.deepEqual(f.api('remove', 3, { memberId: ids[1] }).data.exclusions, []);
+  assert.equal(f.join(6).ok, true);
+  assert.equal(f.api('draw').ok, true);
+});

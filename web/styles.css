@@ -16,3 +16,8 @@ label{display:grid;gap:8px;font-size:13px;font-weight:600;color:var(--muted)}inp
 .privacy-note{font-size:13px;color:var(--muted);line-height:1.45;margin:10px 0}.privacy-note+.photo-pick{margin:18px 0 24px}.plain.danger{color:#a93640}.destructive{background:#a93640}
 
 #roster .remove-member{margin-left:auto;flex-shrink:0;font-size:.875rem}
+
+#settings h3{margin:12px 0}
+#add-exclusion{margin:16px 0}
+#exclusion-list li{display:flex;align-items:center;justify-content:space-between;gap:12px;border-top:1px solid #d9e2db;padding:6px 0}
+#exclusion-list button{flex-shrink:0}

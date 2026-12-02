@@ -3,7 +3,7 @@ import { api, avatarData, randomKey, readAccess, shareURL } from './remote.js';
 const online = !location.pathname.endsWith('/demo.html');
 let access, joiningRoom = false, snapshot, busy = false;
 const $ = id => document.getElementById(id);
-const screens = ['home', 'create', 'profile', 'wishlist', 'room', 'confirm', 'result'];
+const screens = ['home', 'create', 'profile', 'wishlist', 'room', 'settings', 'confirm', 'result'];
 const participants = [];
 let room;
 let user;
@@ -15,6 +15,7 @@ const personalLinkKey = "santa:last-room";
 let pairs;
 let pendingPhoto;
 let photoVersion = 0;
+let exclusionDraft = [];
 let page = 'home';
 const isHost = () => online ? snapshot?.host : user === participants[0];
 const button = (id, fn) => $(id)?.addEventListener('click', fn);
@@ -25,7 +26,9 @@ function notice(message) {
 function show(next) {
   page = next;
   notice('');
-  for (const id of screens) $(id).hidden = id !== next;
+  for (const id of screens) {
+    if ($(id)) $(id).hidden = id !== next;
+  }
   const home = next === 'home';
   if ($('resume-room') && !home) $('resume-room').hidden = true;
   document.querySelector('.top').hidden = !home;
@@ -35,6 +38,7 @@ function show(next) {
   $('edit-profile').hidden = next !== 'room' || Boolean(pairs);
   $('switch-wrap').hidden = online || next !== 'room';
   if (online) {
+    $('room-settings').hidden = next !== 'room' || !isHost() || Boolean(pairs) || !Array.isArray(snapshot.exclusions);
     $('refresh').hidden = next !== 'room';
     $('delete-room').hidden = next !== 'room' || !isHost();
     $('personal').hidden = !['room','result'].includes(next);
@@ -283,6 +287,53 @@ $('switch').onchange = () => { user = participants[Number($('switch').value)]; s
 button('invite', () => online ? openLink(false) : $('invitation').showModal());
 button('cancel-invite', () => $('invitation').close());
 button('register', () => { $('invitation').close(); startProfile(); });
+button('room-settings', () => run(async () => {
+  if (!isHost() || pairs) return;
+  const state = await api('state', credentials());
+  applyState(state);
+  if (!state.host || state.drawn || !Array.isArray(state.exclusions)) return;
+  exclusionDraft = state.exclusions.map(pair => [...pair]);
+  for (const id of ['first-exclusion', 'second-exclusion']) {
+    $(id).replaceChildren(new Option('Выберите участника', ''), ...participants.map(p => new Option(p.name, p.id)));
+  }
+  show('settings');
+  renderExclusions();
+}));
+function renderExclusions() {
+  $('no-exclusions').hidden = exclusionDraft.length > 0;
+  $('exclusion-list').replaceChildren(...exclusionDraft.map(([first, second], index) => {
+    const row = document.createElement('li');
+    const names = document.createElement('span');
+    names.textContent = [first, second].map(id => participants.find(p => p.id === id).name).join(' ↔ ');
+    const remove = document.createElement('button');
+    remove.type = 'button';
+    remove.className = 'plain danger';
+    remove.textContent = 'Убрать';
+    remove.setAttribute('aria-label', 'Убрать исключение: ' + names.textContent);
+    remove.onclick = () => { exclusionDraft.splice(index, 1); renderExclusions(); };
+    row.append(names, remove);
+    return row;
+  }));
+}
+$('add-exclusion')?.addEventListener('submit', event => {
+  event.preventDefault();
+  const first = $('first-exclusion').value;
+  const second = $('second-exclusion').value;
+  if (first === second) { notice('Выберите двух разных участников.'); return; }
+  if (exclusionDraft.some(pair => pair.includes(first) && pair.includes(second))) {
+    notice('Эта пара уже добавлена.');
+    return;
+  }
+  if (exclusionDraft.length >= 100) { notice('Можно добавить не более 100 исключений.'); return; }
+  exclusionDraft.push([first, second]);
+  event.target.reset();
+  renderExclusions();
+  notice('');
+});
+button('save-exclusions', () => run(async () => {
+  applyState(await api('settings', { ...credentials(), exclusions: exclusionDraft }));
+  notice('Исключения сохранены.');
+}));
 button('start-draw', () => { if (isHost() && !pairs && participants.length >= 3) show('confirm'); });
 button('draw', () => {
   if (!isHost() || pairs || participants.length < 3) return;

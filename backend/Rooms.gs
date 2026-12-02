@@ -6,7 +6,7 @@ function doPost(e) {
     let request;
     try { request = JSON.parse(raw); } catch (_) { requireInput_(false); }
     requireInput_(request && typeof request === 'object');
-    requireInput_(['create','join','peek','state','edit','profile','remove','draw','delete'].includes(request.action));
+    requireInput_(['create','join','peek','state','edit','profile','remove','settings','draw','delete'].includes(request.action));
     const key = roomKey_(request.roomId);
     if (['create','join','peek'].includes(request.action)) secret_(request.invite);
     if (request.action !== 'peek') secret_(request.token);
@@ -168,22 +168,68 @@ function purgeExpiredRooms_() {
   finally { lock.releaseLock(); }
 }
 
-function drawRoom_(people) {
+function exclusionKey_(first, second) {
+  return [first, second].sort().join(':');
+}
+
+function exclusions_(input, people) {
+  // Keep the room metadata below the Sheets cell limit even with 500 removed tokens.
+  requireInput_(Array.isArray(input) && input.length <= 100);
+  const ids = new Set(people.map(function (p) { return p.id; }));
+  const unique = new Map();
+  input.forEach(function (pair) {
+    requireInput_(Array.isArray(pair) && pair.length === 2 &&
+      pair[0] !== pair[1] && ids.has(pair[0]) && ids.has(pair[1]));
+    unique.set(exclusionKey_(pair[0], pair[1]), pair.slice().sort());
+  });
+  return Array.from(unique.values());
+}
+
+function drawRoom_(people, exclusions) {
   if (people.length < 3) rejectRoom_('TOO_FEW', 'Для жеребьёвки нужны хотя бы три участника.');
-  // A private shuffle seeded with every member's browser-generated secret digest and fresh server entropy.
+  // Shuffle each side independently. An augmenting path can move previous assignments
+  // so a greedy choice never makes a feasible draw look impossible.
   const seed = Utilities.getUuid() + people.map(function (p) { return p.auth; }).join('');
-  const ordered = people.map(function (p) { return { p: p, key: digest_(seed + ':' + p.id) }; })
-    .sort(function (a, b) { return a.key < b.key ? -1 : a.key > b.key ? 1 : 0; });
-  ordered.forEach(function (entry, i) { entry.p.to = ordered[(i + 1) % ordered.length].p.id; });
+  const order = function (side) {
+    return people.map(function (p) { return { id: p.id, key: digest_(seed + ':' + side + ':' + p.id) }; })
+      .sort(function (a, b) { return a.key < b.key ? -1 : a.key > b.key ? 1 : 0; })
+      .map(function (p) { return p.id; });
+  };
+  const givers = order('giver');
+  const recipients = order('recipient');
+  const blocked = new Set(exclusions.map(function (pair) { return exclusionKey_(pair[0], pair[1]); }));
+  const allowed = new Map(givers.map(function (giver) {
+    return [giver, recipients.filter(function (recipient) {
+      return giver !== recipient && !blocked.has(exclusionKey_(giver, recipient));
+    })];
+  }));
+  const assigned = new Map();
+  function findRecipient(giver, visited) {
+    return allowed.get(giver).some(function (recipient) {
+      if (visited.has(recipient)) return false;
+      visited.add(recipient);
+      if (assigned.has(recipient) && !findRecipient(assigned.get(recipient), visited)) return false;
+      assigned.set(recipient, giver);
+      return true;
+    });
+  }
+  if (!givers.every(function (giver) { return findRecipient(giver, new Set()); })) {
+    rejectRoom_('NO_ASSIGNMENT', 'С этими исключениями жеребьёвка невозможна. Уберите одно из исключений или добавьте участников.');
+  }
+  const byGiver = new Map(Array.from(assigned, function (entry) { return [entry[1], entry[0]]; }));
+  people.forEach(function (person) { person.to = byGiver.get(person.id); });
 }
 
 function publicPerson_(p) { return { id: p.id, name: p.name, photo: p.photo }; }
 
 function snapshot_(state, person) {
   const recipient = person.to && state.people.find(function (p) { return p.id === person.to; });
-  return { room: state.metadata.room, drawn: state.metadata.drawn, host: state.people[0].id === person.id,
+  const host = state.people[0].id === person.id;
+  const result = { room: state.metadata.room, drawn: state.metadata.drawn, host: host,
     members: state.people.map(publicPerson_), me: Object.assign(publicPerson_(person), { wishes: person.wishes }),
     recipient: recipient ? { name: recipient.name, photo: recipient.photo, wishes: recipient.wishes } : null };
+  if (host) result.exclusions = state.metadata.exclusions || [];
+  return result;
 }
 
 function routeRoom_(q, store, key, now) {
@@ -214,7 +260,7 @@ function routeRoom_(q, store, key, now) {
     changed = true;
   }
   if (!person) noAccess_();
-  if (['create','remove','draw','delete'].includes(q.action) && person.id !== state.people[0].id) noAccess_();
+  if (['create','remove','settings','draw','delete'].includes(q.action) && person.id !== state.people[0].id) noAccess_();
   if (q.action === 'delete') {
     store.clear(row);
     return { deleted: true };
@@ -228,6 +274,9 @@ function routeRoom_(q, store, key, now) {
       if (removed.length >= 500) rejectRoom_('ROOM_LIMIT', 'Достигнут лимит удалений в комнате.');
       removed.push(state.people[target].auth);
       state.people.splice(target, 1);
+      if (state.metadata.exclusions) {
+        state.metadata.exclusions = state.metadata.exclusions.filter(function (pair) { return !pair.includes(q.memberId); });
+      }
       changed = true;
     }
   }
@@ -244,8 +293,13 @@ function routeRoom_(q, store, key, now) {
     person.wishes = wishes_(q.wishes);
     changed = true;
   }
+  if (q.action === 'settings') {
+    if (state.metadata.drawn) rejectRoom_('ROOM_CLOSED', 'После жеребьёвки исключения зафиксированы.');
+    state.metadata.exclusions = exclusions_(q.exclusions, state.people);
+    changed = true;
+  }
   if (q.action === 'draw' && !state.metadata.drawn) {
-    drawRoom_(state.people);
+    drawRoom_(state.people, state.metadata.exclusions || []);
     state.metadata.drawn = true;
     changed = true;
   }
